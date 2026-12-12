@@ -161,6 +161,7 @@
     setList('features', (d.features || []).map(featureCard).join(''));
     setList('testimonials', (d.testimonials || []).map(testimonialCard).join(''));
     setList('footer_specialties', specs.slice(0, 7).map(function (s) { return '<li><a class="hover:text-red-400" href="#doctors">' + esc(s.name) + '</a></li>'; }).join('') + '<li><a class="font-semibold text-red-400 hover:text-red-300" href="#specialties">كل التخصصات ←</a></li>');
+    document.querySelectorAll('[data-cms-fn="spec_count"]').forEach(function (el) { el.textContent = 'عرض جميع التخصصات (' + arNum(specs.length) + ')'; });
     var t = today();
     var offers = (d.offers || []).filter(function (o) { return (!o.starts_on || o.starts_on <= t) && (!o.ends_on || o.ends_on >= t); });
     setList('offers', offers.map(offerCard).join(''));
