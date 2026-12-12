@@ -12,6 +12,9 @@ const TURNSTILE_SECRET = Deno.env.get("TURNSTILE_SECRET_KEY") ?? "";
 const ALLOWED = (Deno.env.get("ALLOWED_ORIGINS") ?? "https://lolo651.github.io")
   .split(",").map((s) => s.trim()).filter(Boolean);
 
+// الدومينات المسموح إن الـ CAPTCHA يكون اتحل عليها (من نفس قائمة ALLOWED_ORIGINS)
+const ALLOWED_HOSTS = ALLOWED.map((o) => { try { return new URL(o).hostname; } catch { return ""; } }).filter(Boolean);
+
 function cors(origin: string | null) {
   const ok = origin && ALLOWED.includes(origin);
   return {
@@ -66,7 +69,8 @@ Deno.serve(async (req) => {
   try {
     const r = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", { method: "POST", body: form });
     const v = await r.json();
-    verified = v.success === true && (!v.action || v.action === "booking");
+    verified = v.success === true && (!v.action || v.action === "booking") &&
+      (ALLOWED_HOSTS.length === 0 || ALLOWED_HOSTS.includes(String(v.hostname ?? "")));
   } catch {
     return json({ error: "captcha unavailable" }, 503, origin);
   }

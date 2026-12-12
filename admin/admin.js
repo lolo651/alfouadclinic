@@ -1,3 +1,5 @@
+// منع فتح لوحة التحكم داخل إطار من موقع تاني (clickjacking)
+if (window.top !== window.self) { try { window.top.location = window.self.location.href; } catch (e) {} document.documentElement.innerHTML = ''; throw new Error('framed'); }
 /* Al Fouad clinics – admin dashboard */
 (function () {
   'use strict';

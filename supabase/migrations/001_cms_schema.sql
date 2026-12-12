@@ -572,7 +572,7 @@ insert into public.site_settings(key, value) values
   ('show_doctors', 'true'),
   ('show_features', 'true'),
   ('show_booking', 'true'),
-  ('show_booking_form', 'true'),
+  ('show_booking_form', 'false'),
   ('show_testimonials', 'true'),
   ('show_contact', 'true'),
   ('show_map', 'true'),
