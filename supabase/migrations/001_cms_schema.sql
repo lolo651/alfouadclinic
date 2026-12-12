@@ -563,7 +563,7 @@ insert into public.site_settings(key, value) values
   ('site_title', 'عيادات الفؤاد التخصصية | شارع الهرم – الجيزة'),
   ('meta_description', 'عيادات الفؤاد التخصصية بشارع الهرم – الجيزة: نخبة من الأطباء الاستشاريين في الباطنة والقلب والعظام والجلدية والنساء والأنف والأذن وغيرها. احجز موعدك أونلاين أو اتصل 01096977079.'),
   ('show_stats', 'false'),
-  ('turnstile_site_key', ''),
+  ('turnstile_site_key', '0x4AAAAAAGsh7-6iS70RvhFw'),
   ('show_topbar', 'true'),
   ('show_hero', 'true'),
   ('show_offers', 'true'),
