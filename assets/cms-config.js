@@ -4,3 +4,5 @@ window.CMS_CONFIG = {
   key: 'sb_publishable_Xh5RTaAUXAdn_sYPUN23Vg_XY5H9Fdv',
   bucket: 'site-media'
 };
+// Cloudflare Turnstile public site key (CAPTCHA for the booking form). Leave empty to hide the online booking form.
+window.CMS_CONFIG.turnstileSiteKey = '';

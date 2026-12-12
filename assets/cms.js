@@ -181,7 +181,8 @@
       topbar: isOn(S, 'show_topbar'), hero: isOn(S, 'show_hero'), about: isOn(S, 'show_about'),
       specialties: isOn(S, 'show_specialties') && specs.length > 0, doctors: isOn(S, 'show_doctors') && docs.length > 0,
       features: isOn(S, 'show_features') && (d.features || []).length > 0, booking: isOn(S, 'show_booking'),
-      booking_form: isOn(S, 'show_booking_form'), testimonials: isOn(S, 'show_testimonials') && (d.testimonials || []).length > 0,
+      booking_form: isOn(S, 'show_booking_form') && !!(S.turnstile_site_key || C.turnstileSiteKey),
+      stats: S.show_stats === 'true', testimonials: isOn(S, 'show_testimonials') && (d.testimonials || []).length > 0,
       contact: isOn(S, 'show_contact'), map: isOn(S, 'show_map'), floating: isOn(S, 'show_floating_buttons'),
       offers: isOn(S, 'show_offers') && offers.length > 0
     };
@@ -200,6 +201,7 @@
     if (S.meta_description) { var md = doc.querySelector('meta[name="description"]'); if (md) md.setAttribute('content', S.meta_description); }
 
     fillBookingSelects();
+    setupCaptcha();
   }
 
   function setList(name, html) {
@@ -224,27 +226,32 @@
     dc.innerHTML = '<option value="">أي طبيب متاح</option>' + list.map(function (x) { return '<option value="' + x.id + '">' + esc(x.name) + (x.price ? ' – ' + esc(x.price) : '') + '</option>'; }).join('');
     if (list.some(function (x) { return String(x.id) === cur; })) dc.value = cur;
   }
-  var token = null, tokenAt = 0, tokenReq = null;
-  function rpc(fn, body) {
-    return fetch(C.url + '/rest/v1/rpc/' + fn, { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, HEAD), body: JSON.stringify(body || {}) })
-      .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw j; return j; }); });
+  /* CAPTCHA (Cloudflare Turnstile) – verified on the server by the create-booking Edge Function */
+  var captchaId = null, captchaLoading = false;
+  function siteKey() { return (state && state.S && state.S.turnstile_site_key) || C.turnstileSiteKey || ''; }
+  function setupCaptcha() {
+    var form = document.querySelector('form[data-cms-booking]');
+    if (!form || !siteKey() || captchaLoading) return;
+    if ('IntersectionObserver' in window) {
+      var io = new IntersectionObserver(function (en) { if (en[0].isIntersecting) { io.disconnect(); loadCaptcha(form); } }, { rootMargin: '400px' });
+      io.observe(form);
+    } else loadCaptcha(form);
   }
-  function fetchToken() {
-    if (tokenReq) return tokenReq;
-    tokenReq = rpc('booking_token').then(function (t) { token = t; tokenAt = Date.now(); tokenReq = null; return t; }, function (e) { tokenReq = null; throw e; });
-    return tokenReq;
-  }
-  function readyToken() {
-    var p = token ? Promise.resolve(token) : fetchToken();
-    return p.then(function (t) {
-      var wait = 4500 - (Date.now() - tokenAt);
-      return wait > 0 ? new Promise(function (res) { setTimeout(function () { res(t); }, wait); }) : t;
-    });
+  function loadCaptcha(form) {
+    if (!siteKey() || captchaLoading) return;
+    captchaLoading = true;
+    var box = form.querySelector('[data-cms-captcha]');
+    window.__cmsCaptchaReady = function () {
+      captchaId = window.turnstile.render(box, { sitekey: siteKey(), action: 'booking', language: 'ar', theme: 'light' });
+    };
+    var sc = document.createElement('script');
+    sc.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=__cmsCaptchaReady';
+    sc.async = true; sc.defer = true; document.head.appendChild(sc);
   }
   function initBooking() {
     var form = document.querySelector('form[data-cms-booking]');
     if (!form) return;
-    form.addEventListener('focusin', function () { if (!token) fetchToken().catch(function () {}); }, { once: true });
+
     var msg = form.querySelector('[data-cms-booking-msg]');
     var dateInput = form.querySelector('[name=date]');
     if (dateInput) dateInput.min = today();
@@ -261,21 +268,23 @@
       var name = String(f.get('name') || '').trim(), phone = String(f.get('phone') || '').trim();
       if (name.length < 2) return show(false, 'من فضلك اكتب الاسم بالكامل.');
       if (digits(phone).length < 8) return show(false, 'من فضلك اكتب رقم موبايل صحيح.');
-      var btn = form.querySelector('button[type=submit]'); btn.disabled = true; var old = btn.textContent; btn.textContent = 'جاري الإرسال...';
+      var captcha = window.turnstile && captchaId !== null ? window.turnstile.getResponse(captchaId) : '';
+      if (!captcha) return show(false, 'من فضلك أكّد إنك مش روبوت (المربع اللي فوق زر التأكيد).');
       var body = {
-        p_website: String(f.get('website') || ''),
-        p_name: name, p_phone: digits(phone),
-        p_specialty_id: f.get('specialty') ? Number(f.get('specialty')) : null,
-        p_doctor_id: f.get('doctor') ? Number(f.get('doctor')) : null,
-        p_date: f.get('date') || null, p_time: f.get('time') || '', p_notes: String(f.get('notes') || '')
+        captcha: captcha, website: String(f.get('website') || ''),
+        name: name, phone: digits(phone),
+        specialty_id: f.get('specialty') ? Number(f.get('specialty')) : null,
+        doctor_id: f.get('doctor') ? Number(f.get('doctor')) : null,
+        date: f.get('date') || null, time: f.get('time') || '', notes: String(f.get('notes') || '')
       };
-      readyToken()
-        .then(function (t) { body.p_token = t; token = null; return rpc('create_booking', body); })
+      var btn = form.querySelector('button[type=submit]'); btn.disabled = true; var old = btn.textContent; btn.textContent = 'جاري الإرسال...';
+      fetch(C.url + '/functions/v1/create-booking', { method: 'POST', headers: { 'Content-Type': 'application/json', apikey: C.key }, body: JSON.stringify(body) })
+        .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { if (!r.ok || !j.id) throw { message: j.error || 'failed' }; return j.id; }); })
         .then(function (id) {
           var sel = function (n) { var o = form.querySelector('[name=' + n + ']'); return o.value ? o.options[o.selectedIndex].text : ''; };
           var wa = 'مرحبًا، قمت بالحجز من الموقع.\nرقم الحجز: ' + id + '\nالاسم: ' + name + '\nالموبايل: ' + phone +
-            (sel('specialty') ? '\nالتخصص: ' + sel('specialty') : '') + (sel('doctor') && body.p_doctor_id ? '\nالطبيب: ' + sel('doctor') : '') +
-            (body.p_date ? '\nاليوم: ' + body.p_date : '') + (body.p_time ? '\nالوقت: ' + body.p_time : '');
+            (sel('specialty') ? '\nالتخصص: ' + sel('specialty') : '') + (sel('doctor') && body.doctor_id ? '\nالطبيب: ' + sel('doctor') : '') +
+            (body.date ? '\nاليوم: ' + body.date : '') + (body.time ? '\nالوقت: ' + body.time : '');
           form.reset(); fillDoctors();
           show(true, 'تم استلام طلب الحجز بنجاح ✔ رقم الحجز: <b>' + esc(id) + '</b><br>هنتواصل معاك قريب لتأكيد الموعد. ممكن كمان <a href="' + esc(waLink(state ? state.S : {}, wa)) + '" target="_blank" rel="noopener noreferrer">تأكد الحجز على واتساب</a>.');
         })
@@ -286,10 +295,10 @@
             /invalid phone/.test(m) ? 'من فضلك اكتب رقم موبايل مصري صحيح (مثال: 01012345678).' :
             /invalid name/.test(m) ? 'من فضلك اكتب الاسم بالحروف فقط.' :
             /invalid date/.test(m) ? 'من فضلك اختر تاريخ من النهارده لحد 3 شهور قدام.' :
-            /invalid token/.test(m) ? 'من فضلك اضغط تأكيد الحجز مرة تانية.' :
+            /captcha/.test(m) ? 'التحقق من إنك مش روبوت فشل أو انتهى. أكّده تاني واضغط تأكيد الحجز.' :
             'حصلت مشكلة في الإرسال. جرّب تاني أو احجز على <a href="' + esc(waLink(state ? state.S : {})) + '" target="_blank" rel="noopener noreferrer">واتساب</a>.');
         })
-        .then(function () { btn.disabled = false; btn.textContent = old; fetchToken().catch(function () {}); });
+        .then(function () { btn.disabled = false; btn.textContent = old; if (window.turnstile && captchaId !== null) window.turnstile.reset(captchaId); });
     });
   }
 
