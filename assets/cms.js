@@ -224,9 +224,27 @@
     dc.innerHTML = '<option value="">أي طبيب متاح</option>' + list.map(function (x) { return '<option value="' + x.id + '">' + esc(x.name) + (x.price ? ' – ' + esc(x.price) : '') + '</option>'; }).join('');
     if (list.some(function (x) { return String(x.id) === cur; })) dc.value = cur;
   }
+  var token = null, tokenAt = 0, tokenReq = null;
+  function rpc(fn, body) {
+    return fetch(C.url + '/rest/v1/rpc/' + fn, { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, HEAD), body: JSON.stringify(body || {}) })
+      .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw j; return j; }); });
+  }
+  function fetchToken() {
+    if (tokenReq) return tokenReq;
+    tokenReq = rpc('booking_token').then(function (t) { token = t; tokenAt = Date.now(); tokenReq = null; return t; }, function (e) { tokenReq = null; throw e; });
+    return tokenReq;
+  }
+  function readyToken() {
+    var p = token ? Promise.resolve(token) : fetchToken();
+    return p.then(function (t) {
+      var wait = 4500 - (Date.now() - tokenAt);
+      return wait > 0 ? new Promise(function (res) { setTimeout(function () { res(t); }, wait); }) : t;
+    });
+  }
   function initBooking() {
     var form = document.querySelector('form[data-cms-booking]');
     if (!form) return;
+    form.addEventListener('focusin', function () { if (!token) fetchToken().catch(function () {}); }, { once: true });
     var msg = form.querySelector('[data-cms-booking-msg]');
     var dateInput = form.querySelector('[name=date]');
     if (dateInput) dateInput.min = today();
@@ -245,13 +263,14 @@
       if (digits(phone).length < 8) return show(false, 'من فضلك اكتب رقم موبايل صحيح.');
       var btn = form.querySelector('button[type=submit]'); btn.disabled = true; var old = btn.textContent; btn.textContent = 'جاري الإرسال...';
       var body = {
+        p_website: String(f.get('website') || ''),
         p_name: name, p_phone: digits(phone),
         p_specialty_id: f.get('specialty') ? Number(f.get('specialty')) : null,
         p_doctor_id: f.get('doctor') ? Number(f.get('doctor')) : null,
         p_date: f.get('date') || null, p_time: f.get('time') || '', p_notes: String(f.get('notes') || '')
       };
-      fetch(C.url + '/rest/v1/rpc/create_booking', { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, HEAD), body: JSON.stringify(body) })
-        .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw j; return j; }); })
+      readyToken()
+        .then(function (t) { body.p_token = t; token = null; return rpc('create_booking', body); })
         .then(function (id) {
           var sel = function (n) { var o = form.querySelector('[name=' + n + ']'); return o.value ? o.options[o.selectedIndex].text : ''; };
           var wa = 'مرحبًا، قمت بالحجز من الموقع.\nرقم الحجز: ' + id + '\nالاسم: ' + name + '\nالموبايل: ' + phone +
@@ -263,10 +282,14 @@
         .catch(function (err) {
           var m = (err && err.message) || '';
           show(false, /too many/.test(m) ? 'تم استلام أكثر من حجز بنفس الرقم اليوم. للتعديل كلمنا على الواتساب.' :
-            /invalid date/.test(m) ? 'من فضلك اختر تاريخ اليوم أو بعده.' :
+            /duplicate/.test(m) ? 'الحجز ده متسجل عندنا بالفعل بنفس الرقم والميعاد. هنتواصل معاك قريب.' :
+            /invalid phone/.test(m) ? 'من فضلك اكتب رقم موبايل مصري صحيح (مثال: 01012345678).' :
+            /invalid name/.test(m) ? 'من فضلك اكتب الاسم بالحروف فقط.' :
+            /invalid date/.test(m) ? 'من فضلك اختر تاريخ من النهارده لحد 3 شهور قدام.' :
+            /invalid token/.test(m) ? 'من فضلك اضغط تأكيد الحجز مرة تانية.' :
             'حصلت مشكلة في الإرسال. جرّب تاني أو احجز على <a href="' + esc(waLink(state ? state.S : {})) + '" target="_blank" rel="noopener noreferrer">واتساب</a>.');
         })
-        .then(function () { btn.disabled = false; btn.textContent = old; });
+        .then(function () { btn.disabled = false; btn.textContent = old; fetchToken().catch(function () {}); });
     });
   }
 

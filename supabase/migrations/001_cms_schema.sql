@@ -6,6 +6,32 @@
 -- * مفيش أي مفتاح service_role في الموقع؛ الموقع بيستخدم المفتاح العام (publishable) فقط والحماية كلها بـ RLS.
 -- =====================================================================
 
+-- ================= 0) فحوصات قبل أي تغيير =================
+-- التأكد من وجود وتفعيل pgcrypto (مطلوب للتشفير والأكواد العشوائية)
+create extension if not exists pgcrypto with schema extensions;
+do $$ begin
+  if not exists (select 1 from pg_extension where extname = 'pgcrypto') then
+    raise exception 'pgcrypto is not available – stopping without changes';
+  end if;
+  perform extensions.gen_random_bytes(4);
+  perform extensions.digest('test', 'sha256');
+end $$;
+
+-- فحص السياسات الموجودة: لو فيه أي سياسة RLS قديمة/غير معروفة على جداول المرضى أو الصلاحيات أو المحتوى
+-- التنفيذ كله بيقف (ومفيش أي تغيير بيتحفظ) عشان نراجعها الأول، بدل ما نسيبها تفتح وصول غير مصرح به.
+do $$
+declare bad text;
+begin
+  select string_agg(schemaname || '.' || tablename || ' -> ' || policyname, ', ') into bad
+  from pg_policies
+  where schemaname = 'public'
+    and tablename in ('bookings','admins','site_settings','specialties','doctors','offers','features','testimonials')
+    and policyname not in ('admins: read own row, admins read all', 'settings: public read', 'settings: admin insert', 'settings: admin edit', 'specialties: public read', 'specialties: admin insert', 'specialties: admin edit', 'doctors: public read', 'doctors: admin insert', 'doctors: admin edit', 'offers: public read', 'offers: admin insert', 'offers: admin edit', 'features: public read', 'features: admin insert', 'features: admin edit', 'testimonials: public read', 'testimonials: admin insert', 'testimonials: admin edit', 'bookings: admin read', 'bookings: admin insert', 'bookings: admin edit');
+  if bad is not null then
+    raise exception 'Unknown RLS policies found, review them first: %', bad;
+  end if;
+end $$;
+
 create schema if not exists private;
 revoke all on schema private from public;
 revoke all on schema private from anon;
@@ -53,7 +79,7 @@ begin
     raise exception 'too many attempts';
   end if;
   select id into inv_id from private.admin_invites
-   where code_hash = encode(extensions.digest(upper(regexp_replace(coalesce(invite_code,''), '\s', '', 'g')), 'sha256'), 'hex')
+   where code_hash = encode(extensions.digest(upper(regexp_replace(coalesce(invite_code,''), '[^0-9A-Za-z]', '', 'g')), 'sha256'), 'hex')
      and used_at is null and expires_at > now()
    for update;
   insert into private.admin_claim_attempts(user_id, succeeded) values (uid, inv_id is not null);
@@ -317,22 +343,66 @@ begin new.updated_at := now(); return new; end $$;
 create or replace trigger bookings_touch before update on public.bookings
   for each row execute function public.touch_updated_at();
 
+-- جدول توكنات الحجز (تحقق من جهة الخادم): الفورم لازم ياخد توكن من الخادم الأول،
+-- والتوكن يُستخدم مرة واحدة، ولازم يكون عدّى عليه 4 ثواني على الأقل (البوتات بتبعت فورًا) وأقل من ساعتين.
+create table if not exists private.booking_tokens (
+  token_hash text primary key,
+  client_hash text not null,
+  created_at timestamptz not null default now(),
+  used_at timestamptz
+);
+create index if not exists booking_tokens_client_idx on private.booking_tokens(client_hash, created_at desc);
+
+create or replace function private.client_hash()
+returns text language plpgsql stable security definer set search_path = ''
+as $$
+declare hdr json;
+begin
+  begin hdr := current_setting('request.headers', true)::json; exception when others then hdr := null; end;
+  return encode(extensions.digest(coalesce(nullif(split_part(hdr->>'x-forwarded-for', ',', 1), ''), hdr->>'cf-connecting-ip', 'unknown'), 'sha256'), 'hex');
+end $$;
+
+create or replace function public.booking_token()
+returns text language plpgsql volatile security definer set search_path = ''
+as $$
+declare t text; client text := private.client_hash();
+begin
+  perform pg_advisory_xact_lock(hashtext('alfouad-booking-token'));
+  if (select count(*) from private.booking_tokens where client_hash = client and created_at > now() - interval '1 hour') >= 30 then
+    raise exception 'too many requests';
+  end if;
+  t := encode(extensions.gen_random_bytes(24), 'hex');
+  insert into private.booking_tokens(token_hash, client_hash) values (encode(extensions.digest(t, 'sha256'), 'hex'), client);
+  return t;
+end $$;
+
 -- الحجز من الموقع: الطريق الوحيد للزائر، ومابيرجعش غير رقم الحجز
 create or replace function public.create_booking(
-  p_name text, p_phone text, p_specialty_id bigint default null, p_doctor_id bigint default null,
+  p_token text, p_name text, p_phone text, p_specialty_id bigint default null, p_doctor_id bigint default null,
   p_date date default null, p_time text default '', p_notes text default '', p_website text default '')
 returns bigint language plpgsql security definer set search_path = ''
 as $$
 declare
-  new_id bigint; ph text; nm text; doc_spec bigint; client text; hdr json;
+  new_id bigint; ph text; nm text; doc_spec bigint; client text := private.client_hash(); tok private.booking_tokens%rowtype;
 begin
+  -- قفل يمنع تجاوز الحدود بإرسال طلبات متزامنة: كل الحجوزات بتتراجع واحدة واحدة
+  perform pg_advisory_xact_lock(hashtext('alfouad-create-booking'));
+
   -- فخ للروبوتات: حقل مخفي في الفورم لازم يفضل فاضي
   if coalesce(p_website,'') <> '' then raise exception 'invalid request'; end if;
 
-  nm := btrim(regexp_replace(coalesce(p_name,''), '\s+', ' ', 'g'));
+  -- تحقق التوكن من جهة الخادم
+  select * into tok from private.booking_tokens
+   where token_hash = encode(extensions.digest(coalesce(p_token,''), 'sha256'), 'hex') for update;
+  if not found or tok.used_at is not null or tok.created_at > now() - interval '4 seconds' or tok.created_at < now() - interval '2 hours' then
+    raise exception 'invalid token';
+  end if;
+  update private.booking_tokens set used_at = now() where token_hash = tok.token_hash;
+
+  nm := btrim(regexp_replace(coalesce(p_name,''), '[[:space:]]+', ' ', 'g'));
   if char_length(nm) < 3 or char_length(nm) > 120 or nm !~ '^[[:alpha:][:space:].''-]+$' then raise exception 'invalid name'; end if;
 
-  -- رقم مصري: موبايل 01xxxxxxxxx أو أرضي 02xxxxxxxx (بيقبل +20 / 0020)
+  -- رقم مصري: موبايل 01xxxxxxxxx أو أرضي 02xxxxxxxx (بيقبل +20 / 0020 والأرقام العربي)
   ph := translate(coalesce(p_phone,''), '٠١٢٣٤٥٦٧٨٩', '0123456789');
   ph := regexp_replace(ph, '[^0-9]', '', 'g');
   if ph like '0020%' then ph := '0' || substr(ph, 5);
@@ -349,10 +419,6 @@ begin
     if not found then raise exception 'invalid doctor'; end if;
     if p_specialty_id is not null and doc_spec is distinct from p_specialty_id then raise exception 'invalid doctor'; end if;
   end if;
-
-  -- بصمة الجهاز/الشبكة (مشفرة hash، مش بنخزن عنوان IP نفسه)
-  begin hdr := current_setting('request.headers', true)::json; exception when others then hdr := null; end;
-  client := encode(extensions.digest(coalesce(split_part(hdr->>'x-forwarded-for', ',', 1), hdr->>'cf-connecting-ip', 'unknown'), 'sha256'), 'hex');
 
   -- منع التكرار والحجوزات الوهمية
   if exists (select 1 from public.bookings where phone = ph and status in ('new','confirmed') and not archived
@@ -379,7 +445,9 @@ revoke execute on function public.create_admin_invite() from public;
 revoke execute on function public.list_admins() from public;
 revoke execute on function public.set_admin_active(uuid, boolean) from public;
 revoke execute on function public.touch_updated_at() from public;
-revoke execute on function public.create_booking(text, text, bigint, bigint, date, text, text, text) from public;
+revoke execute on function public.booking_token() from public;
+revoke execute on function private.client_hash() from public;
+revoke execute on function public.create_booking(text, text, text, bigint, bigint, date, text, text, text) from public;
 
 revoke execute on function public.claim_admin(text) from anon;
 revoke execute on function public.create_admin_invite() from anon;
@@ -388,8 +456,9 @@ revoke execute on function public.set_admin_active(uuid, boolean) from anon;
 revoke execute on function public.touch_updated_at() from anon;
 revoke execute on function public.touch_updated_at() from authenticated;
 
+grant execute on function public.booking_token() to anon, authenticated;
 grant execute on function public.is_admin() to anon, authenticated;            -- مطلوبة داخل سياسات RLS
-grant execute on function public.create_booking(text, text, bigint, bigint, date, text, text, text) to anon, authenticated;
+grant execute on function public.create_booking(text, text, text, bigint, bigint, date, text, text, text) to anon, authenticated;
 grant execute on function public.claim_admin(text) to authenticated;
 grant execute on function public.create_admin_invite() to authenticated;    -- وجوه الدالة تتأكد إنه مسؤول
 grant execute on function public.list_admins() to authenticated;            -- وجوه الدالة تتأكد إنه مسؤول
@@ -540,8 +609,9 @@ select * from (values
   ('المسالك البولية', 'علاج أمراض الكلى والمسالك البولية والبروستاتا وأمراض الذكورة.', 'droplets', 8)
 ) v(name, description, icon, sort_order)
 where not exists (select 1 from public.specialties);
-insert into public.doctors(name, specialty_id, qualifications, days, price, sort_order)
-select v.name, (select s.id from public.specialties s where s.name = v.spec order by s.id limit 1), v.qual, v.days, v.price, v.sort_order
+-- الأطباء وآراء المرضى: بيانات مبدئية (مش مؤكدة) فبتتضاف مخفية (is_visible = false)، ومش هتظهر على الموقع إلا لما تراجعيها وتفعّليها من لوحة التحكم.
+insert into public.doctors(name, specialty_id, qualifications, days, price, sort_order, is_visible)
+select v.name, (select s.id from public.specialties s where s.name = v.spec order by s.id limit 1), v.qual, v.days, v.price, v.sort_order, false
 from (values
   ('د. أحمد عبد الرحمن', 'الباطنة العامة', 'دكتوراه الأمراض الباطنة – جامعة القاهرة', 'السبت، الإثنين، الأربعاء', '٤٠٠ ج.م', 1),
   ('د. منى السيد', 'الباطنة العامة', 'دكتوراه الأمراض الباطنة – جامعة عين شمس', 'السبت، الأحد، الثلاثاء، الخميس', '٣٥٠ ج.م', 2),
@@ -563,8 +633,8 @@ select * from (values
   ('موقع مميز', 'في قلب شارع الهرم بالجيزة وسهل الوصول إليه.', 6)
 ) v(title, description, sort_order)
 where not exists (select 1 from public.features);
-insert into public.testimonials(name, text, rating, sort_order)
-select * from (values
+insert into public.testimonials(name, text, rating, sort_order, is_visible)
+select *, false from (values
   ('محمد علي', 'تجربة ممتازة من أول الحجز لحد الكشف، الدكتور شرح لي كل حاجة بالتفصيل والمواعيد مضبوطة جدًا.', 5, 1),
   ('هبة أحمد', 'العيادة نظيفة جدًا والاستقبال محترم، والحجز أونلاين وفر عليّ وقت كبير. شكرًا عيادات الفؤاد.', 5, 2),
   ('أحمد سمير', 'أطباء على مستوى عالي من الخبرة والاحترام، وأسعار الكشف مناسبة. أنصح بها جدًا.', 5, 3),
@@ -573,3 +643,23 @@ select * from (values
   ('سلمى إبراهيم', 'تعامل راقي من الجميع، والمكان سهل الوصول له في شارع الهرم.', 5, 6)
 ) v(name, text, rating, sort_order)
 where not exists (select 1 from public.testimonials);
+
+-- ================= 8) فحص نهائي بعد التنفيذ (لو أي شرط مش متحقق، التنفيذ كله بيتلغي) =================
+do $$
+declare n int;
+begin
+  if not (select relrowsecurity from pg_class where oid = 'public.bookings'::regclass) then raise exception 'RLS not enabled on bookings'; end if;
+  if exists (select 1 from aclexplode((select relacl from pg_class where oid = 'public.bookings'::regclass)) a
+             where a.grantee in (0, 'anon'::regrole::oid)) then
+    raise exception 'anon still has privileges on bookings'; end if;
+  select count(*) into n from pg_policies where schemaname = 'public' and tablename = 'bookings'
+    and (roles && array['anon','public']::name[] or coalesce(qual,'') not like '%is_admin()%' and coalesce(with_check,'') not like '%is_admin()%');
+  if n > 0 then raise exception 'bookings has a policy that is not admin-only'; end if;
+  select count(*) into n from pg_class c join pg_namespace s on s.oid = c.relnamespace
+    where s.nspname = 'public' and c.relkind = 'r' and not c.relrowsecurity;
+  if n > 0 then raise exception 'a public table has RLS disabled'; end if;
+  if has_function_privilege('anon', 'public.claim_admin(text)', 'EXECUTE') or has_function_privilege('anon', 'public.list_admins()', 'EXECUTE')
+     or has_function_privilege('anon', 'public.create_admin_invite()', 'EXECUTE') then
+    raise exception 'anon can execute admin functions'; end if;
+end $$;
+
