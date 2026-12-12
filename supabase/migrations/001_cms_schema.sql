@@ -1,24 +1,29 @@
--- Al Fouad clinics: content management schema (site content + bookings)
--- Safe to run on an empty project. Creates nothing destructive.
+-- =====================================================================
+-- عيادات الفؤاد: جداول لوحة التحكم (نسخة آمنة)
+-- لا يحتوي على أي أمر حذف أو مسح جداول، وكل أمر تعديل فيه شرط WHERE.
+-- كل الأوامر "create ... if not exists" أو إضافة فقط، فمش بتمسح ولا بتغير أي بيانات موجودة.
+-- الحذف من لوحة التحكم = "أرشفة" (إخفاء قابل للاسترجاع)، مفيش بيانات بتتمسح نهائيًا.
+-- =====================================================================
 
 create schema if not exists private;
-revoke all on schema private from public, anon, authenticated;
 
--- ============ Admins ============
+-- ---------- 1) المسؤولين ----------
 create table if not exists public.admins (
-  user_id uuid primary key references auth.users(id) on delete cascade,
+  user_id uuid primary key references auth.users(id),
+  active boolean not null default true,
   created_at timestamptz not null default now()
 );
 alter table public.admins enable row level security;
 
+-- هل المستخدم الحالي مسؤول نشط؟
 create or replace function public.is_admin()
 returns boolean language sql stable security definer set search_path = ''
-as $$ select exists (select 1 from public.admins a where a.user_id = (select auth.uid())) $$;
+as $$ select exists (select 1 from public.admins a where a.user_id = (select auth.uid()) and a.active) $$;
 
-create policy "admins read own row or all if admin" on public.admins
+create policy "admins: read own row, admins read all" on public.admins
   for select to authenticated using (user_id = (select auth.uid()) or (select public.is_admin()));
 
--- one-time admin invite codes (hashed)
+-- أكواد دعوة المسؤولين (محفوظة مشفرة hash، في schema خاص مش ظاهر للـ API)
 create table if not exists private.admin_invites (
   id bigint generated always as identity primary key,
   code_hash text not null unique,
@@ -27,24 +32,25 @@ create table if not exists private.admin_invites (
   used_by uuid
 );
 
+-- تفعيل حساب كمسؤول باستخدام كود دعوة (الكود يُستخدم مرة واحدة)
 create or replace function public.claim_admin(invite_code text)
 returns boolean language plpgsql security definer set search_path = ''
 as $$
 declare inv_id bigint;
 begin
   if auth.uid() is null then raise exception 'not signed in'; end if;
-  if exists (select 1 from public.admins where user_id = auth.uid()) then return true; end if;
+  if exists (select 1 from public.admins where user_id = auth.uid() and active) then return true; end if;
   select id into inv_id from private.admin_invites
    where code_hash = encode(extensions.digest(upper(trim(invite_code)), 'sha256'), 'hex') and used_at is null
    for update;
   if inv_id is null then return false; end if;
   update private.admin_invites set used_at = now(), used_by = auth.uid() where id = inv_id;
-  insert into public.admins(user_id) values (auth.uid()) on conflict do nothing;
+  insert into public.admins(user_id, active) values (auth.uid(), true)
+    on conflict (user_id) do update set active = true where public.admins.user_id = excluded.user_id;
   return true;
 end $$;
-revoke execute on function public.claim_admin(text) from public, anon;
-grant execute on function public.claim_admin(text) to authenticated;
 
+-- إنشاء كود دعوة لمسؤول جديد (للمسؤول فقط)
 create or replace function public.create_admin_invite()
 returns text language plpgsql security definer set search_path = ''
 as $$
@@ -55,45 +61,40 @@ begin
   insert into private.admin_invites(code_hash) values (encode(extensions.digest(c, 'sha256'), 'hex'));
   return c;
 end $$;
-revoke execute on function public.create_admin_invite() from public, anon;
-grant execute on function public.create_admin_invite() to authenticated;
 
+-- قائمة المسؤولين (للمسؤول فقط)
 create or replace function public.list_admins()
-returns table(user_id uuid, email text, created_at timestamptz)
+returns table(user_id uuid, email text, active boolean, created_at timestamptz)
 language plpgsql stable security definer set search_path = ''
 as $$
 begin
   if not public.is_admin() then raise exception 'not allowed'; end if;
-  return query select a.user_id, u.email::text, a.created_at
+  return query select a.user_id, u.email::text, a.active, a.created_at
     from public.admins a join auth.users u on u.id = a.user_id order by a.created_at;
 end $$;
-revoke execute on function public.list_admins() from public, anon;
-grant execute on function public.list_admins() to authenticated;
 
-create or replace function public.remove_admin(target uuid)
+-- إيقاف/تفعيل صلاحية مسؤول آخر (بدون حذف)
+create or replace function public.set_admin_active(target uuid, is_active boolean)
 returns void language plpgsql security definer set search_path = ''
 as $$
 begin
   if not public.is_admin() then raise exception 'not allowed'; end if;
-  if target = auth.uid() then raise exception 'cannot remove yourself'; end if;
-  delete from public.admins where user_id = target;
+  if target = auth.uid() then raise exception 'cannot change yourself'; end if;
+  update public.admins set active = is_active where user_id = target;
 end $$;
-revoke execute on function public.remove_admin(uuid) from public, anon;
-grant execute on function public.remove_admin(uuid) to authenticated;
 
--- ============ Site settings (texts, contacts, hours, social, visibility, images) ============
+-- ---------- 2) إعدادات ونصوص الموقع ----------
 create table if not exists public.site_settings (
   key text primary key,
   value text not null default '',
   updated_at timestamptz not null default now()
 );
 alter table public.site_settings enable row level security;
-create policy "public read settings" on public.site_settings for select to anon, authenticated using (true);
-create policy "admin insert settings" on public.site_settings for insert to authenticated with check ((select public.is_admin()));
-create policy "admin update settings" on public.site_settings for update to authenticated using ((select public.is_admin())) with check ((select public.is_admin()));
-create policy "admin delete settings" on public.site_settings for delete to authenticated using ((select public.is_admin()));
+create policy "settings: public read" on public.site_settings for select to anon, authenticated using (true);
+create policy "settings: admin insert" on public.site_settings for insert to authenticated with check ((select public.is_admin()));
+create policy "settings: admin edit" on public.site_settings for update to authenticated using ((select public.is_admin())) with check ((select public.is_admin()));
 
--- ============ Content lists ============
+-- ---------- 3) محتوى الموقع ----------
 create table if not exists public.specialties (
   id bigint generated always as identity primary key,
   name text not null,
@@ -101,6 +102,7 @@ create table if not exists public.specialties (
   icon text not null default '',
   sort_order int not null default 0,
   is_visible boolean not null default true,
+  archived boolean not null default false,
   created_at timestamptz not null default now()
 );
 
@@ -108,7 +110,7 @@ create table if not exists public.doctors (
   id bigint generated always as identity primary key,
   name text not null,
   title text not null default 'استشاري',
-  specialty_id bigint references public.specialties(id) on delete set null,
+  specialty_id bigint references public.specialties(id),
   qualifications text not null default '',
   bio text not null default '',
   days text not null default '',
@@ -117,6 +119,7 @@ create table if not exists public.doctors (
   photo_url text not null default '',
   sort_order int not null default 0,
   is_visible boolean not null default true,
+  archived boolean not null default false,
   created_at timestamptz not null default now()
 );
 create index if not exists doctors_specialty_idx on public.doctors(specialty_id);
@@ -133,6 +136,7 @@ create table if not exists public.offers (
   ends_on date,
   sort_order int not null default 0,
   is_visible boolean not null default true,
+  archived boolean not null default false,
   created_at timestamptz not null default now()
 );
 
@@ -141,7 +145,8 @@ create table if not exists public.features (
   title text not null,
   description text not null default '',
   sort_order int not null default 0,
-  is_visible boolean not null default true
+  is_visible boolean not null default true,
+  archived boolean not null default false
 );
 
 create table if not exists public.testimonials (
@@ -150,34 +155,49 @@ create table if not exists public.testimonials (
   text text not null,
   rating int not null default 5 check (rating between 1 and 5),
   sort_order int not null default 0,
-  is_visible boolean not null default true
+  is_visible boolean not null default true,
+  archived boolean not null default false
 );
 
-do $$
-declare t text;
-begin
-  foreach t in array array['specialties','doctors','offers','features','testimonials'] loop
-    execute format('alter table public.%I enable row level security', t);
-    execute format('create policy "public read visible %1$s" on public.%1$I for select to anon, authenticated using (is_visible or (select public.is_admin()))', t);
-    execute format('create policy "admin insert %1$s" on public.%1$I for insert to authenticated with check ((select public.is_admin()))', t);
-    execute format('create policy "admin update %1$s" on public.%1$I for update to authenticated using ((select public.is_admin())) with check ((select public.is_admin()))', t);
-    execute format('create policy "admin delete %1$s" on public.%1$I for delete to authenticated using ((select public.is_admin()))', t);
-  end loop;
-end $$;
+alter table public.specialties  enable row level security;
+alter table public.doctors      enable row level security;
+alter table public.offers       enable row level security;
+alter table public.features     enable row level security;
+alter table public.testimonials enable row level security;
 
--- ============ Bookings (private: admins only) ============
+-- الزائر يشوف الظاهر وغير المؤرشف فقط، والمسؤول يشوف كل حاجة
+create policy "specialties: public read"  on public.specialties  for select to anon, authenticated using ((is_visible and not archived) or (select public.is_admin()));
+create policy "doctors: public read"      on public.doctors      for select to anon, authenticated using ((is_visible and not archived) or (select public.is_admin()));
+create policy "offers: public read"       on public.offers       for select to anon, authenticated using ((is_visible and not archived) or (select public.is_admin()));
+create policy "features: public read"     on public.features     for select to anon, authenticated using ((is_visible and not archived) or (select public.is_admin()));
+create policy "testimonials: public read" on public.testimonials for select to anon, authenticated using ((is_visible and not archived) or (select public.is_admin()));
+
+create policy "specialties: admin insert"  on public.specialties  for insert to authenticated with check ((select public.is_admin()));
+create policy "doctors: admin insert"      on public.doctors      for insert to authenticated with check ((select public.is_admin()));
+create policy "offers: admin insert"       on public.offers       for insert to authenticated with check ((select public.is_admin()));
+create policy "features: admin insert"     on public.features     for insert to authenticated with check ((select public.is_admin()));
+create policy "testimonials: admin insert" on public.testimonials for insert to authenticated with check ((select public.is_admin()));
+
+create policy "specialties: admin edit"  on public.specialties  for update to authenticated using ((select public.is_admin())) with check ((select public.is_admin()));
+create policy "doctors: admin edit"      on public.doctors      for update to authenticated using ((select public.is_admin())) with check ((select public.is_admin()));
+create policy "offers: admin edit"       on public.offers       for update to authenticated using ((select public.is_admin())) with check ((select public.is_admin()));
+create policy "features: admin edit"     on public.features     for update to authenticated using ((select public.is_admin())) with check ((select public.is_admin()));
+create policy "testimonials: admin edit" on public.testimonials for update to authenticated using ((select public.is_admin())) with check ((select public.is_admin()));
+
+-- ---------- 4) الحجوزات (بيانات مرضى: للمسؤول فقط) ----------
 create table if not exists public.bookings (
   id bigint generated always as identity (start with 1001) primary key,
   patient_name text not null check (char_length(patient_name) between 2 and 120),
   phone text not null check (char_length(phone) between 6 and 30),
-  specialty_id bigint references public.specialties(id) on delete set null,
-  doctor_id bigint references public.doctors(id) on delete set null,
+  specialty_id bigint references public.specialties(id),
+  doctor_id bigint references public.doctors(id),
   preferred_date date,
   preferred_time text not null default '',
   notes text not null default '' check (char_length(notes) <= 1000),
   status text not null default 'new' check (status in ('new','confirmed','done','cancelled')),
   admin_notes text not null default '',
   source text not null default 'website' check (source in ('website','admin','phone','whatsapp')),
+  archived boolean not null default false,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
@@ -185,16 +205,16 @@ create index if not exists bookings_doctor_idx on public.bookings(doctor_id);
 create index if not exists bookings_specialty_idx on public.bookings(specialty_id);
 create index if not exists bookings_created_idx on public.bookings(created_at desc);
 alter table public.bookings enable row level security;
-create policy "admin read bookings" on public.bookings for select to authenticated using ((select public.is_admin()));
-create policy "admin insert bookings" on public.bookings for insert to authenticated with check ((select public.is_admin()));
-create policy "admin update bookings" on public.bookings for update to authenticated using ((select public.is_admin())) with check ((select public.is_admin()));
-create policy "admin delete bookings" on public.bookings for delete to authenticated using ((select public.is_admin()));
+-- مفيش أي سياسة للزوار: لا قراءة ولا تعديل. المسؤول فقط يقرأ ويضيف ويعدل.
+create policy "bookings: admin read"   on public.bookings for select to authenticated using ((select public.is_admin()));
+create policy "bookings: admin insert" on public.bookings for insert to authenticated with check ((select public.is_admin()));
+create policy "bookings: admin edit"   on public.bookings for update to authenticated using ((select public.is_admin())) with check ((select public.is_admin()));
 
 create or replace function private.touch_updated_at() returns trigger language plpgsql set search_path = '' as $$
 begin new.updated_at := now(); return new; end $$;
-create trigger bookings_touch before update on public.bookings for each row execute function private.touch_updated_at();
+create or replace trigger bookings_touch before update on public.bookings for each row execute function private.touch_updated_at();
 
--- Public booking goes only through this function (validates input, light rate limit, returns booking number)
+-- الحجز من الموقع: الزائر يقدر "يضيف" حجز بس من خلال الدالة دي (مع تحقق وحد أقصى)، ومايقدرش يشوف أي حجز
 create or replace function public.create_booking(
   p_name text, p_phone text, p_specialty_id bigint default null, p_doctor_id bigint default null,
   p_date date default null, p_time text default '', p_notes text default '')
@@ -217,15 +237,11 @@ begin
   returning id into new_id;
   return new_id;
 end $$;
-revoke execute on function public.create_booking(text,text,bigint,bigint,date,text,text) from public;
-grant execute on function public.create_booking(text,text,bigint,bigint,date,text,text) to anon, authenticated;
 
--- ============ Storage bucket for images ============
+-- ---------- 5) تخزين الصور ----------
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values ('site-media', 'site-media', true, 5242880, array['image/png','image/jpeg','image/webp','image/gif'])
 on conflict (id) do nothing;
 
-create policy "admin read site-media" on storage.objects for select to authenticated using (bucket_id = 'site-media' and (select public.is_admin()));
-create policy "admin upload site-media" on storage.objects for insert to authenticated with check (bucket_id = 'site-media' and (select public.is_admin()));
-create policy "admin update site-media" on storage.objects for update to authenticated using (bucket_id = 'site-media' and (select public.is_admin()));
-create policy "admin delete site-media" on storage.objects for delete to authenticated using (bucket_id = 'site-media' and (select public.is_admin()));
+create policy "site-media: admin list"   on storage.objects for select to authenticated using (bucket_id = 'site-media' and (select public.is_admin()));
+create policy "site-media: admin upload" on storage.objects for insert to authenticated with check (bucket_id = 'site-media' and (select public.is_admin()));
