@@ -1,0 +1,48 @@
+/* UX improvements (loaded after the compiled Tailwind CSS and cms.css) */
+
+/* Anchor links land below the sticky 80px header instead of under it */
+html{scroll-padding-top:88px}
+
+/* Visible keyboard focus on every interactive element (WCAG 2.4.7) */
+a:focus-visible,button:focus-visible,select:focus-visible,summary:focus-visible,[tabindex]:focus-visible{outline:3px solid var(--color-accent,#e3141b);outline-offset:3px;border-radius:.75rem}
+.input:focus-visible{outline:2px solid var(--color-brand-500,#3b4fb0);outline-offset:1px}
+
+/* Form fields: 16px text so iOS Safari does not zoom in on focus, and a 48px touch target */
+.input{font-size:1rem;min-height:3rem}
+textarea.input{min-height:7.5rem}
+.input::placeholder{color:#94a3b8}
+
+/* Hero: less dead space under the fold on large screens */
+@media (min-width:64rem){
+  .ux-hero-inner{padding-top:4.5rem;padding-bottom:3.5rem}
+}
+
+/* Mobile hero: readable heading, full-width equal CTAs, smaller decorative logo */
+@media (max-width:39.99rem){
+  .ux-hero-inner{padding-top:2rem;padding-bottom:1rem;gap:1.5rem}
+  .ux-hero-inner h1{font-size:1.9rem;line-height:1.45}
+  .ux-hero-inner h1 + p{font-size:1.0625rem;line-height:1.9}
+  .ux-hero-ctas{display:grid;grid-template-columns:1fr;gap:.75rem}
+  .ux-hero-ctas > a{width:100%;justify-content:center}
+  .ux-hero-art{max-width:240px}
+  .ux-hero-art > :not(.absolute.inset-0):not(.absolute.inset-6):not(.absolute.inset-10):not(.absolute.inset-12){display:none}
+}
+
+/* About "100%" badge: on phones it covered the last feature box; sit it under the card instead */
+@media (max-width:39.99rem){
+  .ux-about-badge{position:relative;inset:auto;margin:-1.5rem auto 0;width:max-content;text-align:center;z-index:1}
+}
+
+/* Specialties: show a short list first, "show all" really expands it */
+#specialties-list:not(.ux-expanded) > :nth-child(n+9){display:none}
+@media (max-width:39.99rem){
+  #specialties-list:not(.ux-expanded) > :nth-child(n+5){display:none}
+  #specialties-list > article{padding:1.25rem}
+}
+[data-ux-showall][hidden]{display:none!important}
+
+/* Respect users who ask for less motion */
+@media (prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
+}
