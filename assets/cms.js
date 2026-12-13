@@ -21,7 +21,8 @@
     if (/^[\w.-]+\.[a-z]{2,}/i.test(u)) return 'https://' + u;
     return '';
   }
-  function arNum(n) { try { return Number(n).toLocaleString('ar-EG'); } catch (e) { return String(n); } }
+  function arNum(n) { return String(Number(n) || 0); }
+  function doctorsLabel(n) { n = Number(n) || 0; return n === 1 ? 'طبيب واحد' : n === 2 ? 'طبيبان' : n <= 10 ? n + ' أطباء' : n + ' طبيبًا'; }
   function digits(s) { return String(s || '').replace(/[٠-٩]/g, function (d) { return '٠١٢٣٤٥٦٧٨٩'.indexOf(d); }).replace(/[^\d+]/g, ''); }
   function telHref(phone) {
     var d = digits(phone);
@@ -47,7 +48,7 @@
   function specialtyCard(s, count, S) {
     var ic = I.spec && (I.spec[s.icon] || I.spec.stethoscope);
     return '<article class="card group relative flex flex-col overflow-hidden p-6 transition duration-300 hover:-translate-y-1 hover:border-brand-200 hover:shadow-soft"><div class="absolute -top-16 -left-16 h-40 w-40 rounded-full bg-linear-to-br from-brand-100 to-red-50 opacity-0 transition group-hover:opacity-100"></div><div class="relative flex items-start justify-between gap-4"><span class="flex h-16 w-16 items-center justify-center rounded-2xl bg-linear-to-br from-brand-700 to-brand-950 text-white shadow-lg shadow-brand-600/20 transition group-hover:scale-105">' + icon(ic, 'lucide h-8 w-8') + '</span>' +
-      (count ? '<span class="flex items-center gap-1 rounded-full bg-brand-50 px-2.5 py-1 text-xs font-bold text-brand-700">' + icon(I.users, 'lucide h-3.5 w-3.5') + ' ' + arNum(count) + ' طبيب</span>' : '') +
+      (count ? '<span class="flex items-center gap-1 rounded-full bg-brand-50 px-2.5 py-1 text-xs font-bold text-brand-700">' + icon(I.users, 'lucide h-3.5 w-3.5') + ' ' + doctorsLabel(count) + '</span>' : '') +
       '</div><h3 class="relative mt-5 text-xl font-bold">' + esc(s.name) + '</h3><p class="relative mt-2 text-sm leading-7 text-slate-600 line-clamp-2">' + esc(s.description) + '</p><div class="relative mt-auto flex gap-2 pt-6"><a class="btn-outline flex-1 px-3 py-2.5" href="#doctors">الأطباء ' + icon(I.arrow, 'lucide h-4 w-4') + '</a><a class="btn-primary flex-1 px-3 py-2.5" href="' + esc(waLink(S, 'مرحبًا، أود حجز موعد في تخصص ' + s.name + ' بعيادات الفؤاد التخصصية')) + '" target="_blank" rel="noopener noreferrer">' + icon(I.cal, 'lucide h-4 w-4') + ' احجز</a></div></article>';
   }
 
@@ -194,6 +195,8 @@
           var li = a.parentElement.tagName === 'LI' ? a.parentElement : a; li.hidden = !vis[k];
         });
     });
+    // "Doctors" buttons on specialty cards only make sense while the doctors section is shown
+    doc.querySelectorAll('[data-cms-list="specialties"] a[href="#doctors"]').forEach(function (a) { a.hidden = !vis.doctors; });
     var mapBox = doc.querySelector('[data-cms-section="map"]');
     if (mapBox && mapBox.parentElement) mapBox.parentElement.hidden = !vis.map;
 
