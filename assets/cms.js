@@ -195,6 +195,8 @@
           var li = a.parentElement.tagName === 'LI' ? a.parentElement : a; li.hidden = !vis[k];
         });
     });
+    // "Doctors" buttons on specialty cards only make sense while the doctors section is shown
+    doc.querySelectorAll('[data-cms-list="specialties"] a[href="#doctors"]').forEach(function (a) { a.hidden = !vis.doctors; });
     var mapBox = doc.querySelector('[data-cms-section="map"]');
     if (mapBox && mapBox.parentElement) mapBox.parentElement.hidden = !vis.map;
 

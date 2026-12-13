@@ -46,3 +46,6 @@ textarea.input{min-height:7.5rem}
   html{scroll-behavior:auto}
   *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
 }
+
+/* Small text links (top bar, footer) get a taller hit area without changing the layout (WCAG 2.5.8) */
+footer ul a,footer .flex.gap-4 > a,[data-cms-section="topbar"] a{display:inline-block;padding-block:.35rem;margin-block:-.35rem}
